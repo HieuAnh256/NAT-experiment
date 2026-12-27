@@ -1,6 +1,6 @@
 # NAT Experiment — Live Network Demonstration
 
-Use one short command per action. Preparation is automated, but the important tests and configuration changes are performed separately so the presenter can explain the real cause and effect.
+Use one short command per action. Preparation is automated
 
 ## Install or update on Ubuntu
 
