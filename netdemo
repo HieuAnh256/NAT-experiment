@@ -1,0 +1,421 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+STATE=/run/nat-lab-demo
+EXT_URL=http://198.51.100.2:8000/
+INBOUND_URL=http://198.51.100.1:8080/
+
+help() {
+    cat <<'HELP'
+netdemo — Computer Networks NAT experiment
+
+Requirement 1: LAN
+  sudo netdemo setup lan
+  sudo netdemo test lan
+
+Requirement 2: Masquerading
+  sudo netdemo setup nat
+  sudo netdemo test before nat
+  sudo netdemo enable nat
+  sudo netdemo test after nat
+
+Requirement 3: Packet capture and connection tracking
+  sudo netdemo setup capture
+  sudo netdemo send traffic
+  sudo netdemo show lan
+  sudo netdemo show wan
+  sudo netdemo show conntrack
+  sudo netdemo show lan full
+  sudo netdemo show wan full
+
+Requirement 4: DNAT
+  sudo netdemo setup dnat
+  sudo netdemo test before dnat
+  sudo netdemo enable dnat
+  sudo netdemo test after dnat
+
+Other
+  sudo netdemo reset
+  netdemo help
+
+Preparation is automated; test and enable commands display and execute
+real Linux commands. The experiment runs only in the four lab namespaces.
+HELP
+}
+
+die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
+
+show_command() {
+    printf '$'
+    printf ' %q' "$@"
+    printf '\n'
+}
+
+run() {
+    show_command "$@"
+    "$@"
+}
+
+require_root() {
+    (( EUID == 0 )) || die "Run this command using sudo."
+}
+
+namespace_exists() {
+    ip netns list | awk '{print $1}' | grep -Fx "$1" >/dev/null
+}
+
+require_lan() {
+    for ns in h1 h2 r1 ext; do
+        namespace_exists "$ns" || die "Run sudo netdemo setup lan first."
+    done
+    [[ -d "$STATE" ]] || die "Lab state is missing. Reset and set up the LAN again."
+}
+
+require_nat_prepared() {
+    require_lan
+    ip netns exec r1 nft list chain ip nat postrouting >/dev/null 2>&1 ||
+        die "Run sudo netdemo setup nat first."
+}
+
+nat_enabled() {
+    ip netns exec r1 nft list chain ip nat postrouting 2>/dev/null |
+        grep -F 'masquerade' >/dev/null
+}
+
+require_dnat_prepared() {
+    require_nat_prepared
+    ip netns exec r1 nft list chain ip nat prerouting >/dev/null 2>&1 ||
+        die "Run sudo netdemo setup dnat first."
+}
+
+dnat_enabled() {
+    ip netns exec r1 nft list chain ip nat prerouting 2>/dev/null |
+        grep -F 'dnat to' >/dev/null
+}
+
+# Only use $STATE, a root-owned runtime directory, for transient lab data.
+setup_lan() {
+    for ns in h1 h2 r1 ext; do
+        if namespace_exists "$ns"; then
+            die "Namespace $ns exists. Run sudo netdemo reset if it belongs to this lab."
+        fi
+    done
+    install -d -m 700 "$STATE"
+
+    for ns in h1 h2 r1 ext; do
+        ip netns add "$ns"
+        ip -n "$ns" link set lo up
+    done
+
+    ip link add h1eth netns h1 type veth peer name r1h1 netns r1
+    ip link add h2eth netns h2 type veth peer name r1h2 netns r1
+    ip link add wan0 netns r1 type veth peer name ext0 netns ext
+
+    ip -n r1 link add br0 type bridge
+    ip -n r1 link set r1h1 master br0
+    ip -n r1 link set r1h2 master br0
+    for iface in br0 r1h1 r1h2 wan0; do
+        ip -n r1 link set "$iface" up
+    done
+
+    ip -n h1 addr add 192.168.10.2/24 dev h1eth
+    ip -n h2 addr add 192.168.10.3/24 dev h2eth
+    ip -n r1 addr add 192.168.10.1/24 dev br0
+    ip -n r1 addr add 198.51.100.1/24 dev wan0
+    ip -n ext addr add 198.51.100.2/24 dev ext0
+    ip -n h1 link set h1eth up
+    ip -n h2 link set h2eth up
+    ip -n ext link set ext0 up
+
+    ip -n h1 route add default via 192.168.10.1
+    ip -n h2 route add default via 192.168.10.1
+    ip netns exec r1 sysctl -qw net.ipv4.ip_forward=1
+
+    printf 'LAN prepared. Inspect it with: sudo netdemo test lan\n'
+}
+
+test_lan() {
+    require_lan
+    run ip netns list
+    for ns in h1 h2 r1 ext; do
+        run ip -n "$ns" -br addr show
+    done
+    run ip -n h1 route
+    run ip netns exec h1 ping -c 1 -W 2 192.168.10.3
+    run ip netns exec h1 ping -c 1 -W 2 192.168.10.1
+    run ip netns exec r1 ping -c 1 -W 2 198.51.100.2
+}
+
+server_listening() {
+    ip netns exec "$1" ss -ltnH "sport = :$2" | grep . >/dev/null
+}
+
+start_server() {
+    local ns=$1 address=$2 port=$3 site=$4 log=$5
+    if ! server_listening "$ns" "$port"; then
+        nohup ip netns exec "$ns" python3 -m http.server "$port" \
+            --bind "$address" --directory "$site" \
+            > "$log" 2>&1 </dev/null &
+    fi
+    local attempt
+    for attempt in {1..30}; do
+        if server_listening "$ns" "$port"; then return 0; fi
+        sleep 0.1
+    done
+    cat "$log" >&2 || true
+    die "HTTP server in $ns did not start."
+}
+
+setup_nat() {
+    require_lan
+    install -d -m 700 "$STATE/ext-site"
+    printf '%s\n' 'External web server (ext): 198.51.100.2:8000' > "$STATE/ext-site/index.html"
+    start_server ext 198.51.100.2 8000 "$STATE/ext-site" "$STATE/ext-server.log"
+
+    # Recreate the table with an empty postrouting chain.
+    # No masquerade or DNAT rule is installed at this stage.
+    ip netns exec r1 nft delete table ip nat 2>/dev/null || true
+    ip netns exec r1 conntrack -F >/dev/null 2>&1 || true
+    ip netns exec r1 nft add table ip nat
+    ip netns exec r1 nft add chain ip nat postrouting \
+        '{ type nat hook postrouting priority srcnat; policy accept; }'
+    ip netns exec r1 curl --noproxy '*' -fsS --max-time 3 -o /dev/null "$EXT_URL"
+    printf 'External web server is running; NAT chain is empty.\n'
+}
+
+# A deliberate before-test shows a genuine curl failure. Treat an
+# expected failure as success so run-all can continue.
+test_before_nat() {
+    require_nat_prepared
+    if nat_enabled; then die "NAT already enabled. Run sudo netdemo setup nat to repeat."; fi
+    if run ip netns exec h1 curl --noproxy '*' -sS -i --max-time 2 "$EXT_URL"; then
+        die "Unexpected connection success before NAT."
+    fi
+}
+
+enable_nat() {
+    require_nat_prepared
+    if nat_enabled; then die "NAT already enabled."; fi
+    run ip netns exec r1 nft add rule ip nat postrouting \
+        oifname wan0 ip saddr 192.168.10.0/24 masquerade
+    run ip netns exec r1 nft list chain ip nat postrouting
+}
+
+test_after_nat() {
+    require_nat_prepared
+    nat_enabled || die "Run sudo netdemo enable nat first."
+    run ip netns exec h1 curl --noproxy '*' -fsS -i --max-time 3 "$EXT_URL"
+    run ip netns exec h2 curl --noproxy '*' -fsS -i --max-time 3 "$EXT_URL"
+    # The HTTP server's real access log displays the translated source IP.
+    run tail -n 2 "$STATE/ext-server.log"
+}
+
+# Manage tcpdump processes by a stored PID, executable name and named
+# network namespace, so we never signal an unrelated process.
+capture_alive() {
+    local side=$1 pid
+    [[ -f "$STATE/$side.pid" ]] || return 1
+    read -r pid < "$STATE/$side.pid" || return 1
+    [[ "$pid" =~ ^[0-9]+$ && -r "/proc/$pid/comm" ]] || return 1
+    [[ $(cat "/proc/$pid/comm" 2>/dev/null) == tcpdump ]] || return 1
+    ip netns identify "$pid" | grep -Fx r1 >/dev/null
+}
+
+stop_captures() {
+    local side pid
+    for side in lan wan; do
+        if capture_alive "$side"; then
+            read -r pid < "$STATE/$side.pid"
+            kill -TERM "$pid" 2>/dev/null || true
+        fi
+    done
+    # Wait briefly for line-buffered output and tcpdump's capture statistics.
+    local attempt
+    for attempt in {1..20}; do
+        if ! capture_alive lan && ! capture_alive wan; then break; fi
+        sleep 0.1
+    done
+    rm -f "$STATE/lan.pid" "$STATE/wan.pid"
+}
+
+start_capture() {
+    local side=$1 iface=$2
+    show_command ip netns exec r1 tcpdump -nnl -i "$iface" -c 100 'tcp port 8000'
+    rm -f "$STATE/$side.pid"
+    # Record the actual PID from inside the namespace before exec'ing tcpdump.
+    nohup ip netns exec r1 bash -c 'printf "%s\n" "$$" > "$1"; shift; exec "$@"' \
+        bash "$STATE/$side.pid" tcpdump -nnl -i "$iface" -c 100 'tcp port 8000' \
+        > "$STATE/$side.txt" 2>&1 </dev/null &
+    local attempt
+    for attempt in {1..30}; do
+        if grep -F 'listening on' "$STATE/$side.txt" >/dev/null 2>&1 &&
+           capture_alive "$side"; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    cat "$STATE/$side.txt" >&2
+    die "Packet capture failed to start."
+}
+
+setup_capture() {
+    require_nat_prepared
+    nat_enabled || die "Enable NAT before starting packet capture."
+    stop_captures
+    ip netns exec r1 conntrack -F >/dev/null 2>&1 || true
+    rm -f "$STATE/lan.txt" "$STATE/wan.txt" "$STATE/traffic-port"
+    start_capture lan br0
+    start_capture wan wan0
+}
+
+send_traffic() {
+    require_nat_prepared
+    capture_alive lan && capture_alive wan ||
+        die "Run sudo netdemo setup capture first."
+    local port=$((40000 + RANDOM % 10000))
+    printf '%s\n' "$port" > "$STATE/traffic-port"
+
+    # Parallel requests, using the same source port in different namespaces,
+    # deliberately create a collision at the NAT router.
+    local -a h1cmd=(ip netns exec h1 curl --noproxy '*' -fsS -i --max-time 3 --local-port "$port" "$EXT_URL")
+    local -a h2cmd=(ip netns exec h2 curl --noproxy '*' -fsS -i --max-time 3 --local-port "$port" "$EXT_URL")
+    show_command "${h1cmd[@]}"
+    "${h1cmd[@]}" > "$STATE/h1-response.txt" 2>&1 &
+    local h1pid=$!
+    show_command "${h2cmd[@]}"
+    "${h2cmd[@]}" > "$STATE/h2-response.txt" 2>&1 &
+    local h2pid=$!
+    local ok=1
+    wait "$h1pid" || ok=0
+    wait "$h2pid" || ok=0
+    stop_captures
+    cat "$STATE/h1-response.txt" "$STATE/h2-response.txt"
+    (( ok )) || die "One or both requests failed. Check NAT setup and repeat capture."
+
+    # Validate the captured evidence, without replacing it with canned output.
+    grep -F "192.168.10.2.$port > 198.51.100.2.8000" "$STATE/lan.txt" >/dev/null ||
+        die "Host 1 SYN not captured. Repeat the capture."
+    grep -F "192.168.10.3.$port > 198.51.100.2.8000" "$STATE/lan.txt" >/dev/null ||
+        die "Host 2 SYN not captured. Repeat the capture."
+    local -a ports
+    mapfile -t ports < <(sed -nE \
+        's/.*IP 198\.51\.100\.1\.([0-9]+) > 198\.51\.100\.2\.8000: Flags \[S\].*/\1/p' \
+        "$STATE/wan.txt" | sort -u)
+    (( ${#ports[@]} >= 2 )) || die "Both translated WAN connections were not captured. Repeat the capture."
+}
+
+show_capture() {
+    require_lan
+    local side=$1 mode=${2:-brief}
+    [[ -s "$STATE/$side.txt" && -f "$STATE/traffic-port" ]] ||
+        die "Run sudo netdemo setup capture, then sudo netdemo send traffic."
+    if [[ "$mode" == full ]]; then
+        run cat "$STATE/$side.txt"
+    else
+        # SYN packets are a concise view of the two original/translated flows.
+        run grep -F 'Flags [S]' "$STATE/$side.txt" ||
+            die "No SYN packets captured. Repeat setup capture and send traffic."
+    fi
+}
+
+show_conntrack() {
+    require_lan
+    run ip netns exec r1 conntrack -L -p tcp
+}
+
+setup_dnat() {
+    require_nat_prepared
+    nat_enabled || die "Enable NAT before preparing DNAT."
+    install -d -m 700 "$STATE/h1-site"
+    printf '%s\n' 'Internal web server (h1): 192.168.10.2:8080' > "$STATE/h1-site/index.html"
+    start_server h1 192.168.10.2 8080 "$STATE/h1-site" "$STATE/h1-server.log"
+    ip netns exec r1 curl --noproxy '*' -fsS --max-time 3 -o /dev/null \
+        http://192.168.10.2:8080/
+
+    # Clear only the DNAT chain, preserving the working masquerade rule.
+    if ip netns exec r1 nft list chain ip nat prerouting >/dev/null 2>&1; then
+        ip netns exec r1 nft flush chain ip nat prerouting
+    else
+        ip netns exec r1 nft add chain ip nat prerouting \
+            '{ type nat hook prerouting priority dstnat; policy accept; }'
+    fi
+    ip netns exec r1 conntrack -F >/dev/null 2>&1 || true
+    printf 'Internal web server is running; DNAT chain is empty.\n'
+}
+
+test_before_dnat() {
+    require_dnat_prepared
+    if dnat_enabled; then die "DNAT already enabled. Run sudo netdemo setup dnat to repeat."; fi
+    if run ip netns exec ext curl --noproxy '*' -sS -i --max-time 2 "$INBOUND_URL"; then
+        die "Unexpected inbound connection success before DNAT."
+    fi
+}
+
+enable_dnat() {
+    require_dnat_prepared
+    if dnat_enabled; then die "DNAT already enabled."; fi
+    run ip netns exec r1 nft add rule ip nat prerouting \
+        iifname wan0 tcp dport 8080 dnat to 192.168.10.2:8080
+    run ip netns exec r1 nft list chain ip nat prerouting
+}
+
+test_after_dnat() {
+    require_dnat_prepared
+    dnat_enabled || die "Run sudo netdemo enable dnat first."
+    run ip netns exec ext curl --noproxy '*' -fsS -i --max-time 3 "$INBOUND_URL"
+    run tail -n 1 "$STATE/h1-server.log"
+}
+
+reset_lab() {
+    printf 'Reset the four lab namespaces: h1, h2, r1, ext.\n'
+    printf 'Do not continue if any of these names belongs to another project.\n'
+    if [[ "${1:-}" != --yes ]]; then
+        local reply
+        read -r -p "Delete these namespaces and stop their processes? [y/N] " reply
+        [[ "$reply" == [yY] ]] || { echo "Cancelled."; return 0; }
+    fi
+
+    local ns
+    for ns in h1 h2 r1 ext; do
+        if namespace_exists "$ns"; then
+            local -a pids
+            mapfile -t pids < <(ip netns pids "$ns")
+            if (( ${#pids[@]} )); then
+                kill "${pids[@]}" 2>/dev/null || true
+                sleep 0.2
+                mapfile -t pids < <(ip netns pids "$ns")
+                if (( ${#pids[@]} )); then kill -KILL "${pids[@]}" 2>/dev/null || true; fi
+            fi
+            run ip netns del "$ns"
+        fi
+    done
+    rm -rf -- "$STATE"
+}
+
+case "$*" in
+    ""|help|--help|-h) help; exit 0 ;;
+esac
+
+require_root
+case "$*" in
+    "setup lan") setup_lan ;;
+    "test lan") test_lan ;;
+    "setup nat") setup_nat ;;
+    "test before nat") test_before_nat ;;
+    "enable nat") enable_nat ;;
+    "test after nat") test_after_nat ;;
+    "setup capture") setup_capture ;;
+    "send traffic") send_traffic ;;
+    "show lan") show_capture lan ;;
+    "show wan") show_capture wan ;;
+    "show lan full") show_capture lan full ;;
+    "show wan full") show_capture wan full ;;
+    "show conntrack") show_conntrack ;;
+    "setup dnat") setup_dnat ;;
+    "test before dnat") test_before_dnat ;;
+    "enable dnat") enable_dnat ;;
+    "test after dnat") test_after_dnat ;;
+    "reset") reset_lab ;;
+    "reset --yes") reset_lab --yes ;;
+    *) help >&2; die "Unknown command: $*" ;;
+esac
