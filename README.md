@@ -257,3 +257,103 @@ sudo bash run-all.sh
 - If packet capture misses a connection, repeat setup capture, send traffic and show the outputs.
 - Server and capture files are stored in `/run/nat-lab-demo`. They are intentionally removed by reset.
 - Do not reboot between the four requirements.
+
+
+
+python3 - <<'PY'
+from pathlib import Path
+
+p = Path("netdemo")
+s = p.read_text()
+
+start = s.index("capture_alive() {")
+end = s.index("\nsetup_capture() {", start)
+
+s = s[:start] + r'''capture_alive() {
+    local side=$1 pid
+
+    [[ -f "$STATE/$side.pid" ]] || return 1
+    read -r pid < "$STATE/$side.pid" || return 1
+    [[ "$pid" =~ ^[0-9]+$ && -r "/proc/$pid/comm" ]] || return 1
+    [[ $(cat "/proc/$pid/comm" 2>/dev/null) == tcpdump ]] || return 1
+    [[ /proc/$pid/ns/net -ef /run/netns/r1 ]]
+}
+
+stop_captures() {
+    local side pid attempt
+
+    for side in lan wan; do
+        if capture_alive "$side"; then
+            read -r pid < "$STATE/$side.pid"
+            kill -TERM "$pid" 2>/dev/null || true
+        fi
+    done
+
+    for attempt in {1..30}; do
+        if ! capture_alive lan && ! capture_alive wan; then
+            rm -f "$STATE/lan.pid" "$STATE/wan.pid"
+            return 0
+        fi
+        sleep 0.1
+    done
+
+    die "Packet capture did not stop gracefully."
+}
+
+start_capture() {
+    local side=$1 iface=$2 attempt
+
+    local -a args=(tcpdump --immediate-mode -U -nn -s 0 \
+        -i "$iface" -w - -c 100 'tcp port 8000')
+
+    show_command ip netns exec r1 "${args[@]}"
+
+    rm -f "$STATE/$side.pid"
+
+    nohup ip netns exec r1 bash -c \
+        'printf "%s\n" "$$" > "$1"; shift; exec "$@"' \
+        bash "$STATE/$side.pid" "${args[@]}" \
+        > "$STATE/$side.pcap" \
+        2> "$STATE/$side.log" </dev/null &
+
+    for attempt in {1..30}; do
+        if grep -Fq 'listening on' "$STATE/$side.log" &&
+           capture_alive "$side"; then
+            return 0
+        fi
+        sleep 0.1
+    done
+
+    cat "$STATE/$side.log" >&2
+    die "Packet capture failed to start."
+}
+
+''' + s[end:]
+
+old = '''    wait "$h2pid" || ok=0
+    stop_captures
+    cat "$STATE/h1-response.txt" "$STATE/h2-response.txt"'''
+
+new = '''    wait "$h2pid" || ok=0
+
+    sleep 1
+    stop_captures
+
+    local side
+    for side in lan wan; do
+        tcpdump -nn -S -r "$STATE/$side.pcap" \
+            > "$STATE/$side.txt" \
+            2>> "$STATE/$side.log" ||
+            die "Could not decode $side capture."
+    done
+
+    cat "$STATE/h1-response.txt" "$STATE/h2-response.txt"'''
+
+if s.count(old) != 1:
+    raise SystemExit("Unexpected source version; no changes saved.")
+
+s = s.replace(old, new)
+p.write_text(s)
+
+print("Capture fix applied.")
+PY
