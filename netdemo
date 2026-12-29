@@ -161,8 +161,9 @@ start_server() {
             --bind "$address" --directory "$site" \
             > "$log" 2>&1 </dev/null &
     fi
+    # Allow 10 s: Python does a reverse DNS lookup before it starts listening.
     local attempt
-    for attempt in {1..30}; do
+    for attempt in {1..100}; do
         if server_listening "$ns" "$port"; then return 0; fi
         sleep 0.1
     done
@@ -222,7 +223,7 @@ capture_alive() {
     read -r pid < "$STATE/$side.pid" || return 1
     [[ "$pid" =~ ^[0-9]+$ && -r "/proc/$pid/comm" ]] || return 1
     [[ $(cat "/proc/$pid/comm" 2>/dev/null) == tcpdump ]] || return 1
-    ip netns identify "$pid" | grep -Fx r1 >/dev/null
+    ip netns identify "$pid" 2>/dev/null | grep -Fx r1 >/dev/null
 }
 
 stop_captures() {
@@ -244,11 +245,13 @@ stop_captures() {
 
 start_capture() {
     local side=$1 iface=$2
-    show_command ip netns exec r1 tcpdump -nnl -i "$iface" -c 100 'tcp port 8000'
+    # Immediate mode writes each packet at once. Otherwise short transfers can
+    # still be in the kernel buffer when stop_captures ends tcpdump.
+    show_command ip netns exec r1 tcpdump --immediate-mode -nnl -i "$iface" -c 100 'tcp port 8000'
     rm -f "$STATE/$side.pid"
     # Record the actual PID from inside the namespace before exec'ing tcpdump.
     nohup ip netns exec r1 bash -c 'printf "%s\n" "$$" > "$1"; shift; exec "$@"' \
-        bash "$STATE/$side.pid" tcpdump -nnl -i "$iface" -c 100 'tcp port 8000' \
+        bash "$STATE/$side.pid" tcpdump --immediate-mode -nnl -i "$iface" -c 100 'tcp port 8000' \
         > "$STATE/$side.txt" 2>&1 </dev/null &
     local attempt
     for attempt in {1..30}; do
