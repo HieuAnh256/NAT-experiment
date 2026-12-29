@@ -1,6 +1,6 @@
 # NAT Experiment — Live Network Demonstration
 
-Use one short command per action. Preparation is automated
+Use one short command per action. Preparation is automated; the important events are visible live in four terminals.
 
 ## Install or update on Ubuntu
 
@@ -31,6 +31,68 @@ sudo netdemo reset
 ```
 
 Confirm only if the four namespace names belong to this lab. This stops their processes and deletes their namespaces. The reset does not modify the VM's normal network configuration.
+
+## Live four-pane dashboard (recommended for the presentation)
+
+The dashboard uses tmux, which is installed by `install.sh`. Maximize the Ubuntu terminal and reduce its font size if necessary so all four panes are visible.
+
+From a regular terminal, start with a clean lab and open the dashboard:
+
+```bash
+sudo netdemo reset
+sudo netdemo dashboard
+```
+
+Confirm the reset only if these namespaces are from this experiment. The dashboard does **not** enable NAT, create the LAN or start the HTTP servers automatically. You control those changes using the existing commands.
+
+```text
++----------------------------+-----------------------------+
+| CONTROL                    | HTTP SERVERS                |
+| netdemo#                   | ext / h1 real access logs   |
++----------------------------+-----------------------------+
+| HOST 1                     | ROUTER                     |
+| Live packets on h1eth      | Live packets on br0 / wan0 |
++----------------------------+-----------------------------+
+```
+
+- **Control:** enter the original demonstration commands one at a time. This shell already runs as root, so `netdemo setup lan` works without `sudo` (using sudo also works).
+- **Host 1:** live ICMP and TCP connection packets from the internal host.
+- **HTTP servers:** real access logs from the external server and internal h1 server; each begins reporting after it is started.
+- **Router:** simultaneous real LAN and WAN packet captures, marked LAN and WAN.
+
+The monitoring panes wait automatically until their interfaces or log files exist. Before NAT is enabled, you can see the LAN host’s original packets but the external web server receives no completed HTTP request. Afterwards the server shows the request from the translated IP. For DNAT, the h1 server logs the real inbound HTTP request. The live views use concise packet filters; requirement 3 still provides the detailed captures and conntrack entries.
+
+Click the control pane (or use **Ctrl+B**, then arrow keys) to focus it. Run these commands in order, pausing to explain the real output:
+
+```bash
+netdemo setup lan
+netdemo test lan
+
+netdemo setup nat
+netdemo test before nat
+netdemo enable nat
+netdemo test after nat
+
+netdemo setup capture
+netdemo send traffic
+netdemo show lan
+netdemo show wan
+netdemo show conntrack
+
+netdemo setup dnat
+netdemo test before dnat
+netdemo enable dnat
+netdemo test after dnat
+```
+
+Use **Ctrl+B**, then **Z** to zoom the current pane temporarily (repeat to return to the four-pane view). **Ctrl+B**, then **D** detaches from the dashboard. Reopen it with `sudo netdemo dashboard` from a normal terminal. To close the dashboard and clean the lab at the end, detach first:
+
+```bash
+sudo netdemo dashboard stop
+sudo netdemo reset
+```
+
+Closing the dashboard only stops its monitoring panes; it does not remove the simulated network. The explicit reset removes only the four lab namespaces after confirmation.
 
 ## Network topology
 

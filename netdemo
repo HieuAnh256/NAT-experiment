@@ -34,6 +34,10 @@ Requirement 4: DNAT
   sudo netdemo enable dnat
   sudo netdemo test after dnat
 
+Live dashboard
+  sudo netdemo dashboard
+  sudo netdemo dashboard stop
+
 Other
   sudo netdemo reset
   netdemo help
@@ -392,12 +396,121 @@ reset_lab() {
     rm -rf -- "$STATE"
 }
 
+
+# A separate tmux server keeps this lab away from the user's other sessions.
+DASH_SOCKET=netdemo-lab
+DASH_SESSION=nat-live
+
+# Packet monitors follow real interfaces, and wait if setup has not run yet.
+# Focus on ICMP and TCP connection setup/teardown to keep the panes readable.
+monitor_interface() {
+    local ns=$1 iface=$2 label=$3
+    local filter='icmp or (tcp and (port 8000 or port 8080) and (tcp[tcpflags] & (tcp-syn|tcp-rst) != 0))'
+    while :; do
+        printf '[%s] Waiting for %s/%s...\n' "$label" "$ns" "$iface"
+        until namespace_exists "$ns" 2>/dev/null &&
+            ip -n "$ns" link show dev "$iface" >/dev/null 2>&1; do
+            sleep 0.25
+        done
+        printf '[%s] Listening on %s/%s (ICMP and TCP SYN/RST)\n' "$label" "$ns" "$iface"
+        # The short line format is real tcpdump output; the prefix identifies
+        # where that packet was observed. Recorded captures remain detailed.
+        ip netns exec "$ns" tcpdump -nnltq -i "$iface" "$filter" 2>/dev/null |
+            sed -u "s/^/[$label] /" || true
+        sleep 0.5
+    done
+}
+
+monitor_log() {
+    local label=$1 logfile=$2
+    printf '[%s] Waiting for HTTP server log...\n' "$label"
+    # GNU tail follows a filename even if it does not exist yet or is recreated.
+    tail -n 0 -F -- "$logfile" 2>/dev/null | sed -u "s/^/[$label] /"
+}
+
+# Monitor jobs live only in their tmux pane. No persistent services are added.
+monitor_group() {
+    local role=$1
+    local -a children=()
+    cleanup_monitors() {
+        if (( ${#children[@]} )); then
+            kill "${children[@]}" 2>/dev/null || true
+        fi
+    }
+    trap 'cleanup_monitors; exit 0' HUP INT TERM
+    trap cleanup_monitors EXIT
+    if [[ "$role" == router ]]; then
+        monitor_interface r1 br0 LAN &
+        children+=("$!")
+        monitor_interface r1 wan0 WAN &
+        children+=("$!")
+    else
+        monitor_log ext "$STATE/ext-server.log" &
+        children+=("$!")
+        monitor_log h1 "$STATE/h1-server.log" &
+        children+=("$!")
+    fi
+    wait "${children[@]}"
+}
+
+dashboard() {
+    command -v tmux >/dev/null || die "Install tmux with sudo bash install.sh first."
+    local -a t=(tmux -L "$DASH_SOCKET")
+    if [[ "${TMUX:-}" == *"/$DASH_SOCKET,"* ]]; then
+        die "You are already in the dashboard. Use the control pane."
+    fi
+    if ! "${t[@]}" has-session -t "$DASH_SESSION" 2>/dev/null; then
+        local self quoted control server host router cols rows
+        self=$(readlink -f "${BASH_SOURCE[0]}")
+        printf -v quoted '%q' "$self"
+        cols=$(tput cols 2>/dev/null || echo 160)
+        rows=$(tput lines 2>/dev/null || echo 48)
+        [[ "$cols" =~ ^[0-9]+$ ]] || cols=160
+        [[ "$rows" =~ ^[0-9]+$ ]] || rows=48
+        # Configure a clean, dedicated session and arrange the four panes.
+        control=$(tmux -L "$DASH_SOCKET" -f /dev/null new-session -d -P -F '#{pane_id}' \
+            -s "$DASH_SESSION" -n LIVE -x "$cols" -y "$rows" \
+            "env PS1='netdemo# ' bash --noprofile --norc -i")
+        server=$("${t[@]}" split-window -h -t "$control" -P -F '#{pane_id}' \
+            "exec bash $quoted monitor servers")
+        host=$("${t[@]}" split-window -v -t "$control" -P -F '#{pane_id}' \
+            "exec bash $quoted monitor host")
+        router=$("${t[@]}" split-window -v -t "$server" -P -F '#{pane_id}' \
+            "exec bash $quoted monitor router")
+
+        "${t[@]}" set-window-option -t "$DASH_SESSION:LIVE" pane-border-status top
+        "${t[@]}" set-window-option -t "$DASH_SESSION:LIVE" pane-border-format ' #{pane_title} '
+        "${t[@]}" set-option -t "$DASH_SESSION" mouse on
+        "${t[@]}" set-option -t "$DASH_SESSION" status-left ' NAT | LIVE '
+        "${t[@]}" set-option -t "$DASH_SESSION" status-right 'Ctrl+b z: zoom | Ctrl+b d: detach'
+        "${t[@]}" select-pane -t "$control" -T 'CONTROL — type demo commands'
+        "${t[@]}" select-pane -t "$server" -T 'HTTP SERVERS — ext and h1 access logs'
+        "${t[@]}" select-pane -t "$host" -T 'HOST 1 — live packets'
+        "${t[@]}" select-pane -t "$router" -T 'ROUTER — LAN / WAN live packets'
+        "${t[@]}" select-pane -t "$control"
+    fi
+    # The dashboard is run with sudo, so its control shell is already root.
+    env -u TMUX "${t[@]}" attach-session -t "$DASH_SESSION"
+}
+
+dashboard_stop() {
+    command -v tmux >/dev/null || return 0
+    if tmux -L "$DASH_SOCKET" has-session -t "$DASH_SESSION" 2>/dev/null; then
+        tmux -L "$DASH_SOCKET" kill-session -t "$DASH_SESSION"
+    fi
+}
+
 case "$*" in
     ""|help|--help|-h) help; exit 0 ;;
 esac
 
 require_root
 case "$*" in
+    "dashboard") dashboard ;;
+    "dashboard stop") dashboard_stop ;;
+    "monitor host") monitor_interface h1 h1eth HOST ;;
+    "monitor router") monitor_group router ;;
+    "monitor servers") monitor_group servers ;;
     "setup lan") setup_lan ;;
     "test lan") test_lan ;;
     "setup nat") setup_nat ;;
