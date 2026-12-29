@@ -260,6 +260,25 @@ sudo bash run-all.sh
 
 
 
+## Packet Capture Fix
+
+This patch improves the reliability of packet capturing in the NAT
+experiment by ensuring that `tcpdump` processes are correctly tracked,
+started, and terminated before decoding the captured packets.
+
+### 1. Back Up the Original Script
+
+Before applying the patch, create a backup of the original `netdemo` file.
+
+```bash
+cp netdemo netdemo.bak
+```
+
+### 2. Apply the Capture Fix
+
+Run the following command from the `NAT-experiment` directory:
+
+```bash
 python3 - <<'PY'
 from pathlib import Path
 
@@ -335,7 +354,6 @@ old = '''    wait "$h2pid" || ok=0
     cat "$STATE/h1-response.txt" "$STATE/h2-response.txt"'''
 
 new = '''    wait "$h2pid" || ok=0
-
     sleep 1
     stop_captures
 
@@ -357,3 +375,52 @@ p.write_text(s)
 
 print("Capture fix applied.")
 PY
+```
+
+Expected output:
+
+```text
+Capture fix applied.
+```
+
+### 3. Verify the Script
+
+Check the modified Bash script for syntax errors:
+
+```bash
+bash -n netdemo
+```
+
+If no output is displayed, the syntax check has passed.
+
+### 4. Explanation of the Fix
+
+| Modification | Purpose |
+| --- | --- |
+| PID validation | Verifies that the process is a valid tcpdump process. |
+| Namespace validation | Ensures the process belongs to router r1. |
+| `--immediate-mode` | Reduces packet capture buffering. |
+| `-U` | Writes captured packets promptly. |
+| `-nn` | Disables hostname and port name resolution. |
+| `-s 0` | Captures complete packets up to tcpdump's snapshot limit. |
+| `kill -TERM` | Terminates packet captures gracefully. |
+| `sleep 1` | Allows additional time for remaining packets to arrive. |
+| `.pcap` files | Stores raw captured packets for later analysis. |
+| `tcpdump -nn -S -r` | Decodes captured packets using absolute TCP sequence numbers. |
+
+### 5. Restore the Original Script (Optional)
+
+If the patch causes unexpected behavior, restore the backup:
+
+```bash
+cp netdemo.bak netdemo
+```
+
+### Notes
+
+- Apply this patch only once.
+- The patch requires the expected original version of `netdemo`.
+- Packet captures are limited to TCP traffic on port 8000.
+- Each capture is limited to 100 packets.
+- The patch should be tested against the original script before use.
+- Passing the syntax check does not guarantee correct runtime behavior.
