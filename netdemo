@@ -34,7 +34,7 @@ Requirement 4: DNAT
   sudo netdemo enable dnat
   sudo netdemo test after dnat
 
-Live dashboard
+Live six-pane dashboard
   sudo netdemo dashboard
   sudo netdemo dashboard stop
 
@@ -459,34 +459,50 @@ dashboard() {
     if [[ "${TMUX:-}" == *"/$DASH_SOCKET,"* ]]; then
         die "You are already in the dashboard. Use the control pane."
     fi
+    # A detached four-pane dashboard from an earlier version must be replaced.
+    # This touches only our dedicated tmux session, not the network namespaces.
+    if "${t[@]}" has-session -t "$DASH_SESSION" 2>/dev/null; then
+        local pane_count
+        pane_count=$("${t[@]}" list-panes -t "$DASH_SESSION:LIVE" -F '#{pane_id}' 2>/dev/null | wc -l || true)
+        if [[ "$pane_count" != 6 ]]; then
+            "${t[@]}" kill-session -t "$DASH_SESSION"
+        fi
+    fi
     if ! "${t[@]}" has-session -t "$DASH_SESSION" 2>/dev/null; then
-        local self quoted control server host router cols rows
+        local self quoted control host1 host2 lan wan servers cols rows
         self=$(readlink -f "${BASH_SOURCE[0]}")
         printf -v quoted '%q' "$self"
         cols=$(tput cols 2>/dev/null || echo 160)
         rows=$(tput lines 2>/dev/null || echo 48)
         [[ "$cols" =~ ^[0-9]+$ ]] || cols=160
         [[ "$rows" =~ ^[0-9]+$ ]] || rows=48
-        # Configure a clean, dedicated session and arrange the four panes.
+        # Three columns, two rows. First divide the window into thirds;
+        # then split each column vertically, preserving the pane order.
         control=$(tmux -L "$DASH_SOCKET" -f /dev/null new-session -d -P -F '#{pane_id}' \
             -s "$DASH_SESSION" -n LIVE -x "$cols" -y "$rows" \
             "env PS1='netdemo# ' bash --noprofile --norc -i")
-        server=$("${t[@]}" split-window -h -t "$control" -P -F '#{pane_id}' \
+        host1=$("${t[@]}" split-window -h -p 66 -t "$control" -P -F '#{pane_id}' \
+            "exec bash $quoted monitor host1")
+        host2=$("${t[@]}" split-window -h -p 50 -t "$host1" -P -F '#{pane_id}' \
+            "exec bash $quoted monitor host2")
+        lan=$("${t[@]}" split-window -v -p 50 -t "$control" -P -F '#{pane_id}' \
+            "exec bash $quoted monitor lan")
+        wan=$("${t[@]}" split-window -v -p 50 -t "$host1" -P -F '#{pane_id}' \
+            "exec bash $quoted monitor wan")
+        servers=$("${t[@]}" split-window -v -p 50 -t "$host2" -P -F '#{pane_id}' \
             "exec bash $quoted monitor servers")
-        host=$("${t[@]}" split-window -v -t "$control" -P -F '#{pane_id}' \
-            "exec bash $quoted monitor host")
-        router=$("${t[@]}" split-window -v -t "$server" -P -F '#{pane_id}' \
-            "exec bash $quoted monitor router")
 
         "${t[@]}" set-window-option -t "$DASH_SESSION:LIVE" pane-border-status top
         "${t[@]}" set-window-option -t "$DASH_SESSION:LIVE" pane-border-format ' #{pane_title} '
         "${t[@]}" set-option -t "$DASH_SESSION" mouse on
         "${t[@]}" set-option -t "$DASH_SESSION" status-left ' NAT | LIVE '
         "${t[@]}" set-option -t "$DASH_SESSION" status-right 'Ctrl+b z: zoom | Ctrl+b d: detach'
-        "${t[@]}" select-pane -t "$control" -T 'CONTROL — type demo commands'
-        "${t[@]}" select-pane -t "$server" -T 'HTTP SERVERS — ext and h1 access logs'
-        "${t[@]}" select-pane -t "$host" -T 'HOST 1 — live packets'
-        "${t[@]}" select-pane -t "$router" -T 'ROUTER — LAN / WAN live packets'
+        "${t[@]}" select-pane -t "$control" -T 'CONTROL'
+        "${t[@]}" select-pane -t "$host1" -T 'HOST 1 | 192.168.10.2'
+        "${t[@]}" select-pane -t "$host2" -T 'HOST 2 | 192.168.10.3'
+        "${t[@]}" select-pane -t "$lan" -T 'ROUTER LAN | br0'
+        "${t[@]}" select-pane -t "$wan" -T 'ROUTER WAN | wan0'
+        "${t[@]}" select-pane -t "$servers" -T 'HTTP SERVERS | ext & h1'
         "${t[@]}" select-pane -t "$control"
     fi
     # The dashboard is run with sudo, so its control shell is already root.
@@ -508,7 +524,10 @@ require_root
 case "$*" in
     "dashboard") dashboard ;;
     "dashboard stop") dashboard_stop ;;
-    "monitor host") monitor_interface h1 h1eth HOST ;;
+    "monitor host"|"monitor host1") monitor_interface h1 h1eth H1 ;;
+    "monitor host2") monitor_interface h2 h2eth H2 ;;
+    "monitor lan") monitor_interface r1 br0 LAN ;;
+    "monitor wan") monitor_interface r1 wan0 WAN ;;
     "monitor router") monitor_group router ;;
     "monitor servers") monitor_group servers ;;
     "setup lan") setup_lan ;;

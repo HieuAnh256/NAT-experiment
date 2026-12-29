@@ -32,13 +32,14 @@ sudo netdemo reset
 
 Confirm only if the four namespace names belong to this lab. This stops their processes and deletes their namespaces. The reset does not modify the VM's normal network configuration.
 
-## Live four-pane dashboard (recommended for the presentation)
+## Live six-pane dashboard (recommended for the presentation)
 
-The dashboard uses tmux, which is installed by `install.sh`. Maximize the Ubuntu terminal and reduce its font size if necessary so all four panes are visible.
+The dashboard uses tmux, which is installed by `install.sh`. Maximize the Ubuntu terminal and reduce its font size if necessary so all six panes are visible. A wide display, ideally around 150 or more terminal columns, makes the side-by-side packet comparison easier to read.
 
 From a regular terminal, start with a clean lab and open the dashboard:
 
 ```bash
+sudo netdemo dashboard stop
 sudo netdemo reset
 sudo netdemo dashboard
 ```
@@ -46,21 +47,21 @@ sudo netdemo dashboard
 Confirm the reset only if these namespaces are from this experiment. The dashboard does **not** enable NAT, create the LAN or start the HTTP servers automatically. You control those changes using the existing commands.
 
 ```text
-+----------------------------+-----------------------------+
-| CONTROL                    | HTTP SERVERS                |
-| netdemo#                   | ext / h1 real access logs   |
-+----------------------------+-----------------------------+
-| HOST 1                     | ROUTER                     |
-| Live packets on h1eth      | Live packets on br0 / wan0 |
-+----------------------------+-----------------------------+
++----------------------+----------------------+----------------------+
+| CONTROL              | HOST 1               | HOST 2               |
+| netdemo#             | 192.168.10.2         | 192.168.10.3         |
++----------------------+----------------------+----------------------+
+| ROUTER LAN           | ROUTER WAN           | HTTP SERVERS         |
+| br0 192.168.10.1     | wan0 198.51.100.1    | ext / h1 access logs |
++----------------------+----------------------+----------------------+
 ```
 
 - **Control:** enter the original demonstration commands one at a time. This shell already runs as root, so `netdemo setup lan` works without `sudo` (using sudo also works).
-- **Host 1:** live ICMP and TCP connection packets from the internal host.
+- **Host 1 and Host 2:** independent live ICMP and TCP connection packet views from h1eth and h2eth.
+- **Router LAN and Router WAN:** two separate live packet captures. Compare the private source address/port on br0 with the translated address/port on wan0.
 - **HTTP servers:** real access logs from the external server and internal h1 server; each begins reporting after it is started.
-- **Router:** simultaneous real LAN and WAN packet captures, marked LAN and WAN.
 
-The monitoring panes wait automatically until their interfaces or log files exist. Before NAT is enabled, you can see the LAN host’s original packets but the external web server receives no completed HTTP request. Afterwards the server shows the request from the translated IP. For DNAT, the h1 server logs the real inbound HTTP request. The live views use concise packet filters; requirement 3 still provides the detailed captures and conntrack entries.
+The monitoring panes wait automatically until their interfaces or log files exist. The NAT after-test and packet-capture experiment generate traffic from both hosts, so both host panes show independent activity. Before NAT is enabled, you can see the LAN host’s original packets but the external web server receives no completed HTTP request. Afterwards the server shows the request from the translated IP. For DNAT, the h1 server logs the real inbound HTTP request. The live views use concise packet filters; requirement 3 still provides the detailed captures and conntrack entries.
 
 Click the control pane (or use **Ctrl+B**, then arrow keys) to focus it. Run these commands in order, pausing to explain the real output:
 
@@ -85,7 +86,7 @@ netdemo enable dnat
 netdemo test after dnat
 ```
 
-Use **Ctrl+B**, then **Z** to zoom the current pane temporarily (repeat to return to the four-pane view). **Ctrl+B**, then **D** detaches from the dashboard. Reopen it with `sudo netdemo dashboard` from a normal terminal. To close the dashboard and clean the lab at the end, detach first:
+Use **Ctrl+B**, then **Z** to zoom the current pane temporarily (repeat to return to the six-pane view). **Ctrl+B**, then **D** detaches from the dashboard. Reopen it with `sudo netdemo dashboard` from a normal terminal. To close the dashboard and clean the lab at the end, detach first:
 
 ```bash
 sudo netdemo dashboard stop
